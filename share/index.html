@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title></title>
+
+    <script>
+        // Change filenames here if necessary. Paths are relative to index.html.
+        const ASSETS = {
+            desktop: {
+                poster: 'desktop.webp',
+                webm: 'desktop.webm',
+                hevc: 'desktop.mp4'
+            },
+            mobile: {
+                poster: 'mobile.webp',
+                webm: 'mobile.webm',
+                hevc: 'mobile.mp4'
+            }
+        };
+
+        // >= 4:3 is desktop; < 4:3 is mobile (including tablets).
+        const desktopMedia = matchMedia('(min-aspect-ratio: 4/3)');
+        const getLayout = () => desktopMedia.matches ? 'desktop' : 'mobile';
+
+        // Start loading the selected still image before parsing the banner.
+        const posterPreload = document.createElement('link');
+        posterPreload.rel = 'preload';
+        posterPreload.as = 'image';
+        posterPreload.href = ASSETS[getLayout()].poster;
+        posterPreload.setAttribute('fetchpriority', 'high');
+        document.head.appendChild(posterPreload);
+    </script>
+
+    <style>
+        html, body {
+             /* background-image: url('bg.png')!important;
+           
+            background-size: 100% auto!important;*/
+            background-color: #ffffff!important;
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: transparent;
+            touch-action: none;
+            overscroll-behavior: none;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+
+        #banner {
+            position: fixed;
+            inset: 0;
+            overflow: hidden;
+            background-color: rgba(0, 0, 0, 0.3) !important;
+
+        }
+
+        #heroVideo, #heroCover {
+            position: absolute;
+            inset: 0;
+            display: block;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            object-position: center center;
+            pointer-events: none;
+            border: 0;
+        }
+
+        /* Default hard cut; supported WebM browsers use the isolated alpha handoff below. */
+        #heroVideo { z-index: 1; opacity: 0; }
+        #heroCover { z-index: 2; opacity: 1; }
+        #banner.is-playing #heroVideo { opacity: 1; }
+        #banner.is-playing #heroCover { opacity: 0; }
+
+        /* Edge/Chromium: warm up the video compositor without hiding the cover. */
+        #banner.is-edge.is-starting #heroVideo { opacity: 0.01; }
+
+        /* Isolate the alpha crossfade from the banner/page background. */
+        #heroMedia { position: absolute; inset: 0; }
+        #banner.smooth-handoff #heroMedia { isolation: isolate; }
+        #banner.smooth-handoff #heroCover { mix-blend-mode: plus-lighter; }
+
+        /* Keep the video compositor active before the handoff. */
+        #banner.smooth-handoff.is-starting #heroVideo { opacity: 0.01; }
+        #banner.smooth-handoff.is-starting #heroCover { opacity: 0.99; }
+
+        /* Complementary alpha weights avoid a dark/bright flash during overlap. */
+        #banner.smooth-handoff.is-playing #heroVideo,
+        #banner.smooth-handoff.is-playing #heroCover {
+            transition: opacity 100ms linear;
+        }
+
+        /* The same full-size input surface stays in place across both phases. */
+        #adfoxClickLayer {
+            position: fixed;
+            inset: 0;
+            z-index: 20000;
+            display: block;
+            width: 100%;
+            height: 100%;
+            padding: 0;
+            margin: 0;
+            border: 0;
+            border-radius: 0;
+            background: transparent;
+            cursor: pointer;
+            touch-action: none;
+            -webkit-tap-highlight-color: transparent;
+            -webkit-appearance: none;
+            appearance: none;
+        }
+
+        #adfoxClickLayer.is-active { touch-action: manipulation; }
+        #adfoxClickLayer:focus-visible { outline: 2px solid white; outline-offset: -4px; }
+    </style>
+</head>
+<body>
+    <div id="banner">
+        <div id="heroMedia">
+            <video id="heroVideo" muted playsinline webkit-playsinline preload="auto"
+                   disablepictureinpicture disableremoteplayback aria-hidden="true"></video>
+            <img id="heroCover" fetchpriority="high" loading="eager" decoding="async" alt="" draggable="false">
+        </div>
+    </div>
+
+    <button id="adfoxClickLayer" type="button"></button>
+
+    <script>
+        'use strict';
+
+        // Original AdFox redirect from the supplied index.html.
+        const TEST_MODE = false;
+        const TEST_URL = 'https://tnt-online.ru';
+        const LOOP_VIDEO = false; // true = repeat; false = hold the last frame.
+        const SWIPE_THRESHOLD = 8; // CSS pixels, in any direction.
+
+        function posterClick() {
+            if (TEST_MODE) {
+                window.open(TEST_URL, '_blank');
+            } else {
+                parent.postMessage('banner.redirect', '*');
+            }
+        }
+
+        const banner = document.getElementById('banner');
+        const video = document.getElementById('heroVideo');
+        const cover = document.getElementById('heroCover');
+        const input = document.getElementById('adfoxClickLayer');
+
+        const ua = navigator.userAgent;
+        const isIOS = /iPad|iPhone|iPod/i.test(ua) ||
+            (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        const isSafari = /Safari/i.test(ua) &&
+            !/Chrome|Chromium|CriOS|FxiOS|Edg|OPR|OPiOS|Android/i.test(ua);
+        const format = (isSafari || isIOS) ? 'hevc' : 'webm';
+        const isEdge = /\bEdg\//i.test(ua) && !isIOS;
+        if (isEdge) banner.classList.add('is-edge');
+        // Limit the new handoff to WebM browsers that support additive blending.
+        // Safari/iOS HEVC keeps its original playback and reveal path.
+        const smoothHandoff = format === 'webm' && window.CSS &&
+            CSS.supports('mix-blend-mode', 'plus-lighter');
+        if (smoothHandoff) banner.classList.add('smooth-handoff');
+
+        // idle -> starting -> playing. Only playing can redirect.
+        let state = 'idle';
+        let layout = null;
+        let playAttempt = 0;
+        let mediaGeneration = 0;
+        let revealPending = false;
+        let revealCycle = 0;
+        let firstTouch = null;
+        let blockClickUntilFreshPress = false;
+
+        video.muted = true;
+        video.defaultMuted = true;
+        video.loop = LOOP_VIDEO;
+
+        function syncLayout() {
+            // Freeze the chosen asset after interaction so rotation does not restart playback.
+            if (state !== 'idle' || firstTouch) return;
+            const next = getLayout();
+            if (next === layout) return;
+            layout = next;
+            mediaGeneration++;
+            playAttempt++;
+            revealPending = false;
+            banner.dataset.layout = layout;
+            banner.dataset.codec = format;
+            cover.src = ASSETS[layout].poster;
+            video.src = ASSETS[layout][format];
+            video.load();
+        }
+
+        function revealVideo(generation) {
+            if (generation !== mediaGeneration || state !== 'starting' ||
+                video.paused || video.readyState < 2) return;
+            state = 'playing';
+            revealPending = false;
+            banner.classList.add('is-playing');
+            banner.classList.remove('is-starting');
+            activateRedirectIfReleased();
+        }
+
+        function activateRedirectIfReleased() {
+            if (state !== 'playing' || firstTouch) return;
+            input.classList.add('is-active');
+            document.documentElement.style.touchAction = 'auto';
+            document.body.style.touchAction = 'auto';
+        }
+
+        function onPlaying() {
+            if (state !== 'starting' || revealPending) return;
+            revealPending = true;
+            const generation = mediaGeneration;
+            const cycle = ++revealCycle;
+            const isCurrent = () => generation === mediaGeneration &&
+                cycle === revealCycle && state === 'starting';
+            const reveal = () => {
+                if (isCurrent()) revealVideo(generation);
+            };
+
+            if (smoothHandoff) {
+                let queued = false;
+                const queueReveal = () => {
+                    if (queued || !isCurrent()) return;
+                    queued = true;
+                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                        queued = false;
+                        reveal();
+                    }));
+                };
+                if (typeof video.requestVideoFrameCallback === 'function') {
+                    video.requestVideoFrameCallback(queueReveal);
+                }
+
+                // A timer alone is not enough. Keep the cover if the video
+                // has not made progress or has not produced a usable frame.
+                const backup = () => {
+                    if (!isCurrent()) return;
+                    const quality = typeof video.getVideoPlaybackQuality === 'function'
+                        ? video.getVideoPlaybackQuality() : null;
+                    const hasFrame = !quality || quality.totalVideoFrames > quality.droppedVideoFrames;
+                    if (!video.paused && video.readyState >= 2 &&
+                        video.currentTime > 0 && hasFrame) queueReveal();
+                    if (isCurrent()) setTimeout(backup, 250);
+                };
+                setTimeout(backup, 500);
+                return;
+            }
+
+            // Edge: give the video compositor two animation frames after submission.
+            // Keep the still visible throughout. Other browsers retain the original path.
+            if (isEdge) {
+                let queued = false;
+                const queueReveal = () => {
+                    if (queued || !isCurrent()) return;
+                    queued = true;
+                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                        queued = false;
+                        reveal();
+                        if (isCurrent()) {
+                            revealPending = false;
+                        }
+                    }));
+                };
+
+                if (typeof video.requestVideoFrameCallback === 'function') {
+                    video.requestVideoFrameCallback(queueReveal);
+                }
+
+                // Backup only once playback has actually progressed.
+                // Never remove the cover merely because a timer elapsed.
+                const backup = () => {
+                    if (!isCurrent()) return;
+                    if (!video.paused && video.readyState >= 2 && video.currentTime > 0) {
+                        queueReveal();
+                    } else if (!video.paused) {
+                        setTimeout(backup, 250);
+                    }
+                };
+                setTimeout(backup, 500);
+                return;
+            }
+
+            // The cover remains visible until a frame is available for display.
+            if (typeof video.requestVideoFrameCallback === 'function') {
+                video.requestVideoFrameCallback(reveal);
+            } else {
+                requestAnimationFrame(() => requestAnimationFrame(reveal));
+            }
+
+            // Some browsers delay frame callbacks for an opacity-zero element.
+            // Only reveal if playback is underway and a decoded frame is available.
+            setTimeout(() => {
+                if (!isCurrent()) return;
+                revealPending = false;
+                reveal();
+            }, 180);
+        }
+        video.addEventListener('playing', onPlaying);
+
+        function resetFailedStart(error) {
+            if (state === 'playing') return;
+            state = 'idle';
+            banner.classList.remove('is-starting');
+            revealPending = false;
+            revealCycle++;
+            playAttempt++;
+            console.warn('Banner video did not start:', error);
+            syncLayout();
+        }
+
+        function startVideo() {
+            if (state === 'playing') return;
+            syncLayout();
+            state = 'starting';
+            if (isEdge || smoothHandoff) banner.classList.add('is-starting');
+            const attempt = ++playAttempt;
+            try {
+                // Call play directly in the trusted gesture, without awaiting preload.
+                // A second call at touchend can unlock Safari after a swipe attempt.
+                const promise = video.play();
+                if (promise && typeof promise.then === 'function') {
+                    promise.then(() => {
+                        if (attempt === playAttempt && !video.paused) onPlaying();
+                    }).catch(error => {
+                        if (attempt !== playAttempt) return;
+                        resetFailedStart(error);
+                    });
+                }
+            } catch (error) {
+                if (attempt === playAttempt) resetFailedStart(error);
+            }
+        }
+
+        video.addEventListener('error', () => {
+            if (state === 'starting') resetFailedStart(video.error);
+            if (state === 'playing') {
+                // Keep the redirect active if playback fails after it began.
+                banner.classList.remove('is-playing');
+            }
+        });
+
+        // Arm a redirect only from a NEW physical gesture, not the compatibility
+        // click that a mobile browser may emit after the swipe that started video.
+        input.addEventListener('pointerdown', () => {
+            if (!firstTouch) blockClickUntilFreshPress = false;
+        });
+        if (!window.PointerEvent) {
+            input.addEventListener('mousedown', () => {
+                if (!firstTouch && !isIOS) {
+                    blockClickUntilFreshPress = false;
+                }
+            });
+        }
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                if (!firstTouch && !event.repeat) blockClickUntilFreshPress = false;
+            }
+        });
+
+        input.addEventListener('click', event => {
+            if (blockClickUntilFreshPress || firstTouch) {
+                event.preventDefault();
+                return;
+            }
+            if (state === 'playing') {
+                posterClick();
+                return;
+            }
+            // First desktop click (or keyboard activation) never redirects.
+            startVideo();
+        });
+
+        function getTouch(list, identifier) {
+            for (let i = 0; i < list.length; i++) {
+                if (list[i].identifier === identifier) return list[i];
+            }
+            return null;
+        }
+
+        input.addEventListener('touchstart', event => {
+            if (state === 'playing' && !firstTouch) {
+                blockClickUntilFreshPress = false;
+                return;
+            }
+            if (layout !== 'mobile' || firstTouch || !event.changedTouches.length) return;
+            const touch = event.changedTouches[0];
+            firstTouch = { id: touch.identifier, x: touch.clientX, y: touch.clientY, moved: false };
+            blockClickUntilFreshPress = true;
+        }, { passive: true });
+
+        input.addEventListener('touchmove', event => {
+            if (!firstTouch) return;
+            const touch = getTouch(event.touches, firstTouch.id);
+            if (!touch) return;
+            if (event.cancelable) event.preventDefault();
+            if (!firstTouch.moved && Math.hypot(touch.clientX - firstTouch.x,
+                touch.clientY - firstTouch.y) >= SWIPE_THRESHOLD) {
+                firstTouch.moved = true;
+                // Attempt immediate start on movement. Muted video can often play here.
+                startVideo();
+            }
+        }, { passive: false });
+
+        input.addEventListener('touchend', event => {
+            if (!firstTouch || !getTouch(event.changedTouches, firstTouch.id)) return;
+            if (event.cancelable) event.preventDefault();
+            firstTouch = null;
+            if (state !== 'playing') {
+                // A tap starts here; for a swipe this is a trusted Safari retry.
+                startVideo();
+            } else {
+                activateRedirectIfReleased();
+            }
+            // Keep the click guard until the next real press.
+        }, { passive: false });
+
+        input.addEventListener('touchcancel', event => {
+            if (!firstTouch || !getTouch(event.changedTouches, firstTouch.id)) return;
+            firstTouch = null;
+            activateRedirectIfReleased();
+        }, { passive: true });
+
+        function syncViewportAfterReveal() {
+            syncLayout();
+            requestAnimationFrame(syncLayout);
+        }
+        if (desktopMedia.addEventListener) {
+            desktopMedia.addEventListener('change', syncLayout);
+        } else if (desktopMedia.addListener) {
+            desktopMedia.addListener(syncLayout);
+        }
+        window.addEventListener('resize', syncLayout);
+        window.addEventListener('orientationchange', syncViewportAfterReveal);
+        window.addEventListener('pageshow', syncViewportAfterReveal);
+        window.addEventListener('focus', syncViewportAfterReveal);
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                syncViewportAfterReveal();
+                if (state === 'starting' && !video.paused && video.readyState >= 2) {
+                    onPlaying();
+                }
+            }
+        });
+
+        syncLayout();
+    </script>
+</body>
+</html>
